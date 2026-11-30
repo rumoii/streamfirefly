@@ -314,6 +314,45 @@ describe("resource preview lifecycle", () => {
     wrapper.unmount();
   });
 
+  it.each(["play button", "media play event", "loaded metadata", "loaded frame waiting to be captured", "still preparing"])(
+    "only times out a manual preview that is still preparing after %s",
+    async outcome => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const waitingForFrame = outcome === "loaded frame waiting to be captured";
+      const videoCandidate = { ...candidate, type: "video", url: "https://media.example/clip.mp4", poster: waitingForFrame ? undefined : "https://media.example/poster.jpg" };
+      const wrapper = mount(ResourcesView, { props: { candidates: [videoCandidate], loading: false, viewState: defaultState() } });
+      try {
+        await flushPromises();
+        const video = wrapper.get("video");
+        expect(wrapper.find(".preview-status").exists()).toBe(true);
+        expect(video.attributes("src")).toBe(videoCandidate.url);
+
+        if (outcome === "play button") await wrapper.get(".preview-play").trigger("click");
+        if (outcome === "media play event") await video.trigger("play");
+        if (outcome === "loaded metadata") await video.trigger("loadedmetadata");
+        if (waitingForFrame) {
+          vi.spyOn(globalThis, "requestAnimationFrame").mockReturnValue(1);
+          await video.trigger("loadeddata");
+        }
+        await flushPromises();
+
+        await vi.advanceTimersByTimeAsync(15000);
+        if (outcome === "still preparing" || waitingForFrame) {
+          expect(wrapper.get(".inline-error").text()).toContain("预览准备超时");
+          expect(video.attributes("src")).toBeUndefined();
+        } else {
+          expect(wrapper.find(".inline-error").exists()).toBe(false);
+          expect(video.attributes("src")).toBe(videoCandidate.url);
+          expect(HTMLMediaElement.prototype.pause).not.toHaveBeenCalled();
+        }
+      } finally {
+        wrapper.unmount();
+        await flushPromises();
+        vi.useRealTimers();
+      }
+    }
+  );
+
   it("stops preview when suspended or cover-only while retaining resource selection", async () => {
     const wrapper = mount(ResourcesView, { props: { candidates: [candidate], loading: false, viewState: defaultState() } });
     await flushPromises();
@@ -391,4 +430,74 @@ describe("resource guidance", () => {
     expect(wrapper.get(".extra-hint").text()).toBe("提示");
     wrapper.unmount();
   });
+});
+
+describe('automatic metadata for visible resources',()=>{
+ let observerCallback:IntersectionObserverCallback;let observed:Element[];
+ beforeEach(()=>{
+  observed=[];hlsMock.instances.length=0;sent.length=0;
+  vi.stubGlobal('IntersectionObserver',class {constructor(cb:IntersectionObserverCallback){observerCallback=cb;} observe(el:Element){observed.push(el);} unobserve(){} disconnect(){} });
+  vi.spyOn(HTMLMediaElement.prototype,'play').mockResolvedValue(undefined);vi.spyOn(HTMLMediaElement.prototype,'pause').mockImplementation(()=>{});vi.spyOn(HTMLMediaElement.prototype,'load').mockImplementation(()=>{});
+  vi.spyOn(HTMLCanvasElement.prototype,'getContext').mockReturnValue({drawImage:vi.fn()} as any);vi.spyOn(HTMLCanvasElement.prototype,'toDataURL').mockReturnValue('data:image/jpeg;base64,auto');
+ });
+ afterEach(()=>{vi.restoreAllMocks();vi.unstubAllGlobals();});
+ const intersect=(ids:string[])=>observerCallback(observed.map(target=>({target,isIntersecting:ids.includes((target as HTMLElement).dataset.candidateId!),intersectionRatio:1})) as IntersectionObserverEntry[],{} as IntersectionObserver);
+ it('loads only intersecting rows, captures once, and keeps downloads available',async()=>{
+  const second={...candidate,id:'second',url:'https://media.example/second.m3u8'};
+  const wrapper=mount(ResourcesView,{props:{candidates:[candidate,second],loading:false,viewState:defaultState(''),sourceContextId:'page',sniffingActive:true,connected:true}});await flushPromises();
+  expect(hlsMock.instances).toHaveLength(0);expect(observed).toHaveLength(2);
+  intersect([candidate.id]);await flushPromises();expect(hlsMock.instances).toHaveLength(1);
+  const video=wrapper.get('[data-metadata-probe]').element as HTMLVideoElement;
+  Object.defineProperties(video,{duration:{configurable:true,value:16},videoWidth:{configurable:true,value:1280},videoHeight:{configurable:true,value:720}});
+  await wrapper.get('[aria-label^="下载："]').trigger('click');expect(wrapper.emitted('download')).toHaveLength(1);
+  await wrapper.get('[data-metadata-probe]').trigger('loadeddata');await flushPromises();
+  expect(wrapper.emitted('metadata')?.at(-1)?.[1]).toMatchObject({poster:'data:image/jpeg;base64,auto',duration:16,width:1280,height:720});
+  expect(hlsMock.instances[0].destroyed).toBe(true);expect(wrapper.find('[data-metadata-probe]').exists()).toBe(false);
+  intersect([candidate.id]);await flushPromises();expect(hlsMock.instances).toHaveLength(1);
+  wrapper.unmount();
+ });
+ it('cancels for pause and context changes, ignores late results, and prioritizes details',async()=>{
+  const wrapper=mount(ResourcesView,{props:{candidates:[candidate],loading:false,viewState:defaultState(''),sourceContextId:'page',sniffingActive:true}});await flushPromises();intersect([candidate.id]);await flushPromises();
+  const first=hlsMock.instances[0];expect(first).toBeDefined();
+  await wrapper.setProps({sniffingActive:false});await flushPromises();expect(first.destroyed).toBe(true);
+  first.emit('manifestParsed',{levels:[{width:999,height:999}]});expect(wrapper.emitted('metadata')).toBeUndefined();
+  await wrapper.setProps({sniffingActive:true});await flushPromises();expect(hlsMock.instances).toHaveLength(2);
+  const second=hlsMock.instances[1];await wrapper.setProps({viewState:defaultState(candidate.id)});await flushPromises();expect(second.destroyed).toBe(true);
+  expect(hlsMock.instances.filter(i=>!i.destroyed)).toHaveLength(1);
+  await wrapper.setProps({sourceContextId:'another-page',viewState:defaultState(''),candidates:[]});await flushPromises();
+  expect(hlsMock.instances.every(i=>i.destroyed)).toBe(true);wrapper.unmount();
+ });
+ it('reads audio duration without starting playback',async()=>{
+  const audio={id:'audio',url:'https://media.example/a.mp3',type:'audio'};
+  const wrapper=mount(ResourcesView,{props:{candidates:[audio],loading:false,viewState:defaultState(''),sourceContextId:'page',sniffingActive:true}});await flushPromises();intersect([audio.id]);await flushPromises();
+  const element=wrapper.get('[data-metadata-probe]').element;Object.defineProperty(element,'duration',{configurable:true,value:12});
+  await wrapper.get('[data-metadata-probe]').trigger('loadedmetadata');await flushPromises();
+  expect(wrapper.emitted('metadata')?.at(-1)?.[1]).toMatchObject({duration:12});expect(HTMLMediaElement.prototype.play).not.toHaveBeenCalled();wrapper.unmount();
+ });
+ it('does not load after cancellation while preview headers are still being installed',async()=>{
+  const api=(await import('../api')).extensionApi();let release!:(value:any)=>void;
+  vi.spyOn(api.runtime,'sendMessage').mockImplementation(async (message:any)=>{
+   sent.push(message);if(message.type==='preview.headers.apply')return new Promise(resolve=>{release=resolve;});return {ok:true};
+  });
+  const wrapper=mount(ResourcesView,{props:{candidates:[candidate],loading:false,viewState:defaultState(''),sourceContextId:'page',sniffingActive:true}});await flushPromises();intersect([candidate.id]);await flushPromises();
+  expect(hlsMock.instances).toHaveLength(0);wrapper.unmount();release({ok:true});await flushPromises();
+  expect(hlsMock.instances).toHaveLength(0);expect(wrapper.emitted('metadata')).toBeUndefined();
+  expect(sent.some(m=>m.type==='preview.headers.clear')).toBe(true);
+ });
+ it('does not start another preview when header cleanup fails',async()=>{
+  const api=(await import('../api')).extensionApi();
+  vi.spyOn(api.runtime,'sendMessage').mockImplementation(async (message:any)=>({ok:message.type!=='preview.headers.clear'}));
+  const second={...candidate,id:'second',url:'https://media.example/second.m3u8'};
+  const wrapper=mount(ResourcesView,{props:{candidates:[candidate,second],loading:false,viewState:defaultState(''),sourceContextId:'page',sniffingActive:true}});await flushPromises();intersect([candidate.id,second.id]);await flushPromises();
+  await wrapper.setProps({viewState:defaultState(second.id)});await flushPromises();
+  expect(hlsMock.instances.every(i=>i.destroyed)).toBe(true);expect(hlsMock.instances).toHaveLength(1);wrapper.unmount();
+ });
+ it('times out a stalled resource and advances to the next visible one',async()=>{
+  vi.useFakeTimers();
+  const second={...candidate,id:'second',url:'https://media.example/second.m3u8'};
+  const wrapper=mount(ResourcesView,{props:{candidates:[candidate,second],loading:false,viewState:defaultState(''),sourceContextId:'page',sniffingActive:true}});await flushPromises();intersect([candidate.id,second.id]);await flushPromises();
+  expect(hlsMock.instances).toHaveLength(1);await vi.advanceTimersByTimeAsync(15001);await flushPromises();
+  expect(hlsMock.instances[0].destroyed).toBe(true);expect(hlsMock.instances[1].source).toBe(second.url);
+  wrapper.unmount();await flushPromises();vi.useRealTimers();
+ });
 });
