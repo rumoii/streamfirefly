@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { onBeforeUnmount, ref, watch } from "vue";
 import type { UiContext } from "../../types";
-import { sendMessage } from "../../api";
+import { openCapture as openCaptureControl } from "./client";
 import { sessionError } from "../session-client";
 import DeepSearchPanel from "./DeepSearchPanel.vue";
 import SfIcon from "../../ui/SfIcon.vue";
@@ -16,8 +16,7 @@ async function openCapture() {
   const current = ++revision;
   busy.value = true;
   try {
-    const result = await sendMessage({ type: "capture.control.open", payload: { tabId: props.context?.sourceTabId } });
-    if (!result?.ok) throw new Error(result?.error || "无法打开捕捉控制页");
+    await openCaptureControl(props.context.sourceTabId);
     if (current === revision) error.value = "";
   } catch (reason) { if (current === revision) error.value = sessionError(reason); }
   finally { if (current === revision) busy.value = false; }

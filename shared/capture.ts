@@ -1,3 +1,9 @@
+export interface CaptureControlPayload {
+  tabId: number;
+  sourceContextId?: string;
+  objectUrl?: string;
+  screen?: { left: number; top: number; width: number; height: number };
+}
 export interface CaptureSource {
   id: string;
   frameId: number;

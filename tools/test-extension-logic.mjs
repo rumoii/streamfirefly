@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import assert from 'node:assert/strict';
+import test from 'node:test';
 import { createPreview } from '../extension/src/preview.js';
 import { buildSync } from 'esbuild';
 import path from 'node:path';
@@ -18,6 +19,9 @@ const createdTabs = [];
 const sourceWindow = { id: 1, left: -1100, top: 50, width: 1000, height: 800 };
 const createdWindows = [];
 let rejectWindowCreate = false;
+let rejectAttention = false;
+const windowAttempts = [];
+const captureSnapshots = new Map();
 const tabUpdates = [];
 const windowUpdates = [];
 const localGetQueries = [];
@@ -84,6 +88,17 @@ const api = {
         queueMicrotask(() => {
           if (nativeInfoError && message.type === 'host.info') { nativeListeners.message({ id: message.id, ok: false, error: nativeInfoError }); return; }
           if (nativeConfigureError && message.type === 'network.configure') { nativeListeners.message({ id: message.id, ok: false, error: nativeConfigureError }); return; }
+          if (message.type.startsWith('capture.')) {
+            let value;
+            if (message.type === 'capture.open') {
+              const id = `record-${captureSnapshots.size}`;
+              captureSnapshots.set(id, { id, state: 'capturing', bytes: 123 });
+              value = { id, endpoint: 'ws://127.0.0.1:1234', token: 'a'.repeat(64) };
+            }
+            if (message.type === 'capture.abort') captureSnapshots.get(message.payload.id).state = 'interrupted';
+            if (message.type === 'capture.list') value = structuredClone([...captureSnapshots.values()]);
+            nativeListeners.message({ id: message.id, ok: true, value }); return;
+          }
           nativeListeners.message({ version: 1, id: message.id, ok: true, protocolVersion: 3, supportedProtocolVersions: [3], capabilities: ['inline-hls-v1', 'task-control-v1', 'hls-selection-v1', 'task-output-group-v1', 'hls-segment-engine-v1', 'hls-live-engine-v1', 'task-queue-v1', 'task-idempotency-v1', 'integration-program-v1', 'capture-stream-v1', 'network-policy-v1'] });
         });
       }
@@ -113,14 +128,22 @@ const api = {
   },
   windows: {
     get: async id => {
+      if (id === 41) return { id, type: 'popup' };
       if (id !== sourceWindow.id) throw new Error('window_not_found');
-      return { ...sourceWindow };
+      return { ...sourceWindow, type: 'normal' };
     },
     create: async properties => {
-      if (rejectWindowCreate) throw new Error('window creation rejected');
+      windowAttempts.push({ ...properties });
+      if (rejectWindowCreate === true || (rejectWindowCreate === 'focused' && 'focused' in properties)) throw new Error('window creation rejected');
       createdWindows.push({ ...properties });
+      const tab = { id: nextTabId++, windowId: 41, active: true, url: properties.url };
+      tabsById.set(tab.id, tab);
+      return { id: 41, type: 'popup', tabs: [tab] };
     },
-    update: async (id, properties) => { windowUpdates.push({ id, properties: { ...properties } }); }
+    update: async (id, properties) => {
+      windowUpdates.push({ id, properties: { ...properties } });
+      if (rejectAttention && properties.drawAttention) throw new Error('attention rejected');
+    }
   }
 };
 const source = buildSync({ entryPoints: [path.join(root, 'extension/src/background.js')], bundle: true, format: 'iife', write: false, define: editionDefine('chrome-store') }).outputFiles[0].text;
@@ -130,7 +153,14 @@ class FixtureWorker {
   postMessage(job) { queueMicrotask(() => { if (!this.stopped) this.scope.self.onmessage({ data: structuredClone(job) }); }); }
   terminate() { this.stopped = true; }
 }
-vm.runInNewContext(source, { chrome: api, Worker: FixtureWorker, Error, URL, URLSearchParams, Map, Set, Number, Object, Date, Promise, TextEncoder, TextDecoder, Headers, Uint8Array, AbortSignal, crypto: webcrypto, structuredClone, fetch: async (url, init) => { fetchCalls.push({ url, init }); return fetchResponse; }, setTimeout, clearTimeout, console });
+class CaptureSocket {
+  send(value) {
+    if (value.startsWith('{')) queueMicrotask(() => this.onmessage({ data: '{"ready":true}' }));
+  }
+  close() {}
+  constructor() { queueMicrotask(() => this.onopen()); }
+}
+vm.runInNewContext(source, { chrome: api, Worker: FixtureWorker, WebSocket: CaptureSocket, setInterval, clearInterval, Error, URL, URLSearchParams, Map, Set, Number, Object, Date, Promise, TextEncoder, TextDecoder, Headers, Uint8Array, AbortSignal, crypto: webcrypto, structuredClone, fetch: async (url, init) => { fetchCalls.push({ url, init }); return fetchResponse; }, setTimeout, clearTimeout, console });
 
 const settle = () => new Promise(resolve => setImmediate(resolve));
 const flush = async () => { for (let index = 0; index < 6; index += 1) await settle(); };
@@ -584,19 +614,155 @@ if (!returned.ok || tabsById.has(controlTab.id) || !tabUpdates.some(update => up
 const missingReturn = await send({ type: 'ui.source.activate', payload: { tabId: 999, closeCurrent: false } }, { url: controlTab.url, tab: { ...controlTab } });
 if (missingReturn.ok || missingReturn.error !== 'source_tab_unavailable') throw new Error(`Missing source tab did not fail clearly: ${JSON.stringify(missingReturn)}`);
 
-const openCaptureControl = () => send({ type: 'capture.control.open', payload: { tabId: 7, sourceContextId: oldSourceContextId, objectUrl: 'blob:https://media.example/source' } });
+const objectUrl = 'blob:https://media.example/source';
+const nextBlob = 'blob:https://media.example/next';
+const openCaptureControl = (payload = {}) => send({ type: 'capture.control.open', payload: { tabId: 7, sourceContextId: oldSourceContextId, objectUrl, ...payload } });
 const captureUrl = api.runtime.getURL('dist/app.html?surface=options&captureTab=7&captureBlob=blob%3Ahttps%3A%2F%2Fmedia.example%2Fsource');
-const tabsBeforeCapture = createdTabs.length;
-assert.equal((await openCaptureControl()).ok, true);
-assert.equal(createdWindows.length, 1, 'Capture control should open a separate window');
-assert.deepEqual(createdWindows[0], { type: 'popup', focused: true, url: captureUrl, width: 500, height: 720, left: -616, top: 90 });
-assert.equal(createdTabs.length, tabsBeforeCapture);
+const captureTabs = () => [...tabsById.values()].filter(tab => tab.url?.startsWith(captureUrl.split('&captureBlob')[0]));
+function clearControls() { for (const tab of captureTabs()) tabsById.delete(tab.id); }
+const area = { left: -1800, top: 0, width: 2400, height: 1080 };
 
-rejectWindowCreate = true;
-assert.equal((await openCaptureControl()).ok, true);
-rejectWindowCreate = false;
-assert.equal(createdTabs.length, tabsBeforeCapture + 1);
-assert.equal(createdTabs.at(-1).url, captureUrl);
+await test('capture control reuses one popup for concurrent and subsequent opens', async () => {
+  const before = createdWindows.length;
+  const replies = await Promise.all([openCaptureControl(), openCaptureControl()]);
+  assert.ok(replies.every(reply => reply.ok));
+  assert.equal(createdWindows.length - before, 1, 'only one popup for the source');
+  const [tab] = captureTabs();
+  assert.equal(tab.url, captureUrl);
+  assert.equal((await openCaptureControl()).ok, true);
+  assert.deepEqual(tabUpdates.at(-1), { id: tab.id, properties: { active: true } });
+  assert.deepEqual(windowUpdates.at(-1), { id: tab.windowId, properties: { focused: true } });
+  assert.equal(captureTabs().length, 1);
+});
+clearControls();
+await test('capture control finds an existing fallback tab and navigates only to a requested new blob', async () => {
+  const tab = await api.tabs.create({ url: captureUrl });
+  const before = createdWindows.length;
+  await openCaptureControl({ objectUrl: undefined });
+  assert.equal(tabsById.get(tab.id).url, captureUrl);
+  await openCaptureControl({ objectUrl: nextBlob });
+  assert.equal(new URL(tabsById.get(tab.id).url).searchParams.get('captureBlob'), nextBlob);
+  assert.equal(createdWindows.length, before);
+  assert.deepEqual(windowUpdates.at(-1), { id: tab.windowId, properties: { focused: true } });
+});
+clearControls();
+await test('capture control places the popup beside the source or inside with missing or invalid screen bounds', async () => {
+  const positions = [];
+  for (const screen of [area, { ...area, width: 1800 }, { ...area, left: -1100, width: 1000 }, undefined,
+    { ...area, width: -1 }, { ...area, top: NaN }, { ...area, width: 999999 }]) {
+    assert.equal((await openCaptureControl({ screen })).ok, true);
+    const { left, top, width, height, type, focused, url } = createdWindows.at(-1);
+    assert.deepEqual({ width, height, type, focused, url }, { width: 500, height: 720, type: 'popup', focused: true, url: captureUrl });
+    positions.push([left, top]);
+    clearControls();
+  }
+  assert.deepEqual(positions, [[-100, 90], [-1600, 90], ...Array(5).fill([-616, 90])]);
+});
+for (const rejection of ['focused', true]) {
+  await test(`capture popup retries without focused (rejection=${rejection})`, async () => {
+    clearControls(); rejectWindowCreate = rejection;
+    const before = windowAttempts.length, tabsBefore = createdTabs.length;
+    try { assert.equal((await openCaptureControl()).ok, true); }
+    finally { rejectWindowCreate = false; }
+    const attempts = windowAttempts.slice(before);
+    assert.equal(attempts.length, 2, 'popup creation attempts');
+    const { focused, ...retry } = attempts[0];
+    assert.equal(focused, true);
+    assert.deepEqual(attempts[1], retry);
+    assert.equal(createdTabs.length - tabsBefore, rejection === true ? 1 : 0);
+    assert.equal(captureTabs()[0].url, captureUrl);
+  });
+}
+clearControls();
+
+const sourceForCapture = { id: '1', frameId: 0, documentToken: 'source-document' };
+api.webNavigation.getAllFrames = async () => [{ frameId: 0, url: tabsById.get(7).url }];
+const originalScript = api.scripting.executeScript, originalSend = api.tabs.sendMessage;
+api.scripting.executeScript = async () => [{ result: { installed: true, sources: [{ id: '1', tracks: ['video/mp4'], state: 'open' }] } }];
+api.tabs.sendMessage = async (id, message, options) => message.type === 'capture.identity'
+  ? { ok: true, documentToken: sourceForCapture.documentToken } : originalSend(id, message, options);
+const controlRequest = (type, payload) => send({ type, payload }, { url: captureUrl, tab: captureTabs()[0] });
+async function withRecording(run) {
+  clearControls();
+  assert.equal((await openCaptureControl()).ok, true);
+  const opened = await controlRequest('capture.open', { tabId: 7, sourceContextId: oldSourceContextId, source: sourceForCapture });
+  assert.equal(opened.ok, true, opened.error);
+  try { await run(opened.value.id); }
+  finally {
+    await controlRequest('capture.close', { tabId: 7, id: opened.value.id });
+    const snapshot = captureSnapshots.get(opened.value.id);
+    if (snapshot.state === 'capturing') snapshot.state = 'complete';
+    await controlRequest('capture.list'); await flush();
+    clearControls();
+  }
+}
+await test('active recording keeps its existing control URL', () => withRecording(async () => {
+  const [tab] = captureTabs(), before = tabUpdates.length;
+  await openCaptureControl({ objectUrl: nextBlob });
+  assert.deepEqual(tabUpdates.slice(before), [{ id: tab.id, properties: { active: true } }]);
+  assert.equal(tab.url, captureUrl);
+  assert.equal(captureTabs().length, 1);
+}));
+await test('closing the control and reopening it exposes the same ongoing recording', () => withRecording(async id => {
+  const [tab] = captureTabs();
+  await api.tabs.remove(tab.id); listeners.removed(tab.id);
+  await flush();
+  assert.equal((await openCaptureControl()).ok, true);
+  assert.notEqual(captureTabs()[0].id, tab.id);
+  const context = await controlRequest('capture.context', { tabId: 7 });
+  const record = (await controlRequest('capture.list')).value.find(item => item.id === id);
+  assert.deepEqual([context.value.sourceTabId, record.tabId, record.state], [7, 7, 'capturing']);
+  assert.equal((await controlRequest('capture.speed', { tabId: 7, id, speed: 2 })).ok, true);
+}));
+async function checkCaptureOutcome(outcome) {
+  await withRecording(async id => {
+    let before = windowUpdates.length;
+    if (outcome === 'normal tab') captureTabs()[0].windowId = sourceWindow.id;
+    rejectAttention = outcome === 'attention rejected';
+    try {
+      if (outcome === 'interrupted') {
+        const result = await send({ type: 'capture.interrupted', payload: { id, documentToken: sourceForCapture.documentToken } }, { tab: { id: 7 }, frameId: 0 });
+        assert.equal(result.ok, true);
+      } else {
+        const result = await send({ type: 'capture.ended', payload: { id, documentToken: sourceForCapture.documentToken } }, { tab: { id: 7 }, frameId: 0 });
+        assert.equal(result.ok, true);
+        Object.assign(captureSnapshots.get(id), { state: 'finalizing' });
+        await controlRequest('capture.list');
+        await flush();
+        assert.deepEqual(windowUpdates.slice(before), []);
+        if (outcome === 'closed while saving') {
+          const [tab] = captureTabs();
+          await api.tabs.remove(tab.id); listeners.removed(tab.id);
+          await flush();
+        }
+        if (outcome === 'complete') {
+          await openCaptureControl({ objectUrl: nextBlob });
+          assert.equal(captureTabs()[0].url, captureUrl);
+          assert.equal(captureTabs().length, 1);
+          before = windowUpdates.length;
+        }
+        Object.assign(captureSnapshots.get(id), { state: outcome === 'partial' ? 'partial' : 'complete', outputs: ['video.mp4'] });
+        if (outcome === 'closed while saving') await openCaptureControl();
+      }
+      const record = (await controlRequest('capture.list')).value.find(item => item.id === id);
+      assert.equal(record.state, captureSnapshots.get(id).state);
+      if (outcome !== 'interrupted') assert.deepEqual([...record.outputs], ['video.mp4']);
+      await controlRequest('capture.list'); await flush();
+      const updates = windowUpdates.slice(before);
+      assert.deepEqual(updates, ['normal tab', 'closed while saving'].includes(outcome) ? [] : [{ id: 41, properties: { drawAttention: true } }]);
+    } finally { rejectAttention = false; }
+  });
+}
+for (const outcome of ['complete', 'partial', 'interrupted', 'attention rejected']) {
+  await test(`capture completion attention: ${outcome}`, async () => {
+    if (outcome === 'complete') {
+      await checkCaptureOutcome('normal tab');
+      await checkCaptureOutcome('closed while saving');
+    }
+    await checkCaptureOutcome(outcome);
+  });
+}
+api.scripting.executeScript = originalScript; api.tabs.sendMessage = originalSend;
 const staleCapture = await send({ type: 'capture.control.open', payload: { tabId: 7, sourceContextId: 'stale', objectUrl: 'blob:https://media.example/source' } });
 if (staleCapture.ok || staleCapture.error !== 'capture_document_changed') throw new Error(`Stale Blob capture intent was accepted: ${JSON.stringify(staleCapture)}`);
 await send({ type: 'media.add', candidate: { url: 'blob:https://media.example/source', mime: 'video/unknown', source: 'dom' } }, { tab: { id: 7 } });
@@ -620,9 +786,14 @@ if (!activeView.ok || activeView.context.sourceContextId === oldSourceContextId 
 if (activeView.context.resourceViewState.type !== 'all' || activeView.context.resourceViewState.pattern) throw new Error(`Source navigation did not reset resource view state: ${JSON.stringify(activeView.context.resourceViewState)}`);
 
 await send({ type: 'media.add', candidate: { url: 'https://media.example/final.mp4', mime: 'video/mp4' } }, { tab: { id: 7 } });
+assert.equal((await openCaptureControl({ sourceContextId: activeView.context.sourceContextId })).ok, true);
+const [controlBeforeSourceClose] = captureTabs();
 tabsById.delete(7);
 listeners.removed(7);
 await flush();
+assert.ok(tabsById.has(controlBeforeSourceClose.id));
+assert.equal((await controlRequest('capture.context', { tabId: 7 })).error, '来源页面已关闭');
+clearControls();
 if (sessionValues['media-candidates-v2:7']) throw new Error('Closing a source tab did not remove its ephemeral media state');
 nativeListeners.disconnect();
 nativeInfoError = 'native_host_timeout';

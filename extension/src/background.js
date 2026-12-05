@@ -259,7 +259,7 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
     (async () => {
       const state = await loadTabState(tabId);
       if (message.payload?.sourceContextId && state.sourceContextId !== message.payload.sourceContextId) throw new Error("capture_document_changed");
-      await capture.openControl(tabId, message.payload?.objectUrl || "");
+      await capture.openControl(tabId, message.payload?.objectUrl || "", message.payload?.screen);
     })().then(() => sendResponse({ ok: true }), error => sendResponse({ ok: false, error: error.message || "捕捉控制页打开失败" })); return true;
   }
   if (message?.type === "capture.context" && sender.url?.split(/[?#]/, 1)[0] === api.runtime.getURL("dist/app.html")) {
