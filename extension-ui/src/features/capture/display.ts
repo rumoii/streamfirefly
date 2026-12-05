@@ -28,7 +28,7 @@ export interface CaptureGuidance { text: string; warning: boolean }
 export function recordingGuidance(session?: CaptureSnapshot): CaptureGuidance {
   const bytes = session?.bytes || 0, free = session?.freeBytes, needed = bytes + MERGE_MARGIN;
   if (free !== undefined && free < needed) return { text: `硬盘空间已经不够生成视频了（还差约 ${formatBytes(needed - free)}）。可以先点“停止并保存”，清理硬盘后再点“重新生成文件”，已录到的内容不会丢失。`, warning: true };
-  if (session?.paused) return { text: `已收到 ${formatBytes(bytes)}，但来源页的视频暂停了，录不到新内容。请点“去来源页播放”，在来源页继续播放。`, warning: true };
+  if (session?.paused) return { text: `已收到 ${formatBytes(bytes)}，但来源页的视频暂停了，录不到新内容。请点“去来源页播放”，在来源页继续播放。录制时来源页要保持可见：不要最小化它的窗口，也不要在那个窗口里切到别的标签。`, warning: true };
   if (free !== undefined && free < needed + SPACE_WARNING) return { text: `注意：硬盘只剩 ${formatBytes(free)}，录完生成视频还需要约 ${formatBytes(bytes)}。建议现在点“停止并保存”，或先清理硬盘。`, warning: true };
   return { text: `正在录制，已收到 ${formatBytes(bytes)}。让视频播放到结尾会自动保存，也可以随时点“停止并保存”。`, warning: false };
 }
