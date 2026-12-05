@@ -142,11 +142,25 @@ export function createCaptureCoordinator(api, nativeRequest, evaluation, resourc
     for (const snapshot of result.value) if (history.get(snapshot.id)?.ended) snapshot.ended = true;
     return result.value.map(snapshot => { const session = history.get(snapshot.id); return { ...snapshot, bytes: snapshot.bytes ?? 0, tracks: snapshot.tracks || [], outputs: snapshot.outputs || [], tabId: session?.tabId, source: session?.source, speed: session?.speed, speedOverridden: session?.speedOverridden, paused: session?.paused, state: session?.state === "stopping" && ["armed", "capturing"].includes(snapshot.state) ? "stopping" : snapshot.state, error: snapshot.error === "capture_disconnected" && session?.error ? session.error : snapshot.error || (snapshot.state !== "complete" ? session?.error || (session?.cleanupFailed ? "capture_cleanup_failed" : undefined) : undefined) }; });
   }
-  function openControl(tabId, objectUrl = "") {
+  async function openControl(tabId, objectUrl = "") {
     if (objectUrl && (!String(objectUrl).startsWith("blob:") || String(objectUrl).length > 16384)) throw new Error("capture_object_url_invalid");
     const params = new URLSearchParams({ surface: "options", captureTab: String(tabId) });
     if (objectUrl) params.set("captureBlob", String(objectUrl));
-    return api.tabs.create({ url: api.runtime.getURL(`dist/app.html?${params}`) });
+    const url = api.runtime.getURL(`dist/app.html?${params}`);
+    try {
+      const tab = await api.tabs.get(tabId);
+      const source = await api.windows.get(tab.windowId);
+      if ([source.left, source.top, source.width, source.height].every(Number.isInteger) && source.width >= 2 && source.height > 0) {
+        const width = Math.min(560, Math.floor(source.width / 2));
+        const height = Math.min(source.height, 900, Math.max(360, source.height - 80));
+        const left = source.left + Math.max(0, source.width - width - 16);
+        const top = source.top + Math.min(40, source.height - height);
+        return await api.windows.create({ url, type: "popup", width, height, left, top, focused: true });
+      }
+    } catch {
+      // Fall back to a tab when window lookup or popup creation is unavailable.
+    }
+    return api.tabs.create({ url });
   }
   function senderSession(sender, payload) {
     const session = sessions.get(sender.tab?.id);

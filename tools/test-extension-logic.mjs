@@ -15,6 +15,9 @@ const nativePosted = [];
 const localValues = { sniffMode: 'always' };
 const sessionValues = {};
 const createdTabs = [];
+const sourceWindow = { id: 1, left: -1100, top: 50, width: 1000, height: 800 };
+const createdWindows = [];
+let rejectWindowCreate = false;
 const tabUpdates = [];
 const windowUpdates = [];
 const localGetQueries = [];
@@ -108,7 +111,17 @@ const api = {
     onUpdated: { addListener: listener => { listeners.updated = listener; } },
     onActivated: { addListener: listener => { listeners.activated = listener; } }
   },
-  windows: { update: async (id, properties) => { windowUpdates.push({ id, properties: { ...properties } }); } }
+  windows: {
+    get: async id => {
+      if (id !== sourceWindow.id) throw new Error('window_not_found');
+      return { ...sourceWindow };
+    },
+    create: async properties => {
+      if (rejectWindowCreate) throw new Error('window creation rejected');
+      createdWindows.push({ ...properties });
+    },
+    update: async (id, properties) => { windowUpdates.push({ id, properties: { ...properties } }); }
+  }
 };
 const source = buildSync({ entryPoints: [path.join(root, 'extension/src/background.js')], bundle: true, format: 'iife', write: false, define: editionDefine('chrome-store') }).outputFiles[0].text;
 const evaluationSource = buildSync({ entryPoints: [path.join(root, 'extension/src/evaluation-worker.ts')], bundle: true, format: 'iife', write: false }).outputFiles[0].text;
@@ -571,10 +584,19 @@ if (!returned.ok || tabsById.has(controlTab.id) || !tabUpdates.some(update => up
 const missingReturn = await send({ type: 'ui.source.activate', payload: { tabId: 999, closeCurrent: false } }, { url: controlTab.url, tab: { ...controlTab } });
 if (missingReturn.ok || missingReturn.error !== 'source_tab_unavailable') throw new Error(`Missing source tab did not fail clearly: ${JSON.stringify(missingReturn)}`);
 
-const captureContext = oldSourceContextId;
-const openedCapture = await send({ type: 'capture.control.open', payload: { tabId: 7, sourceContextId: captureContext, objectUrl: 'blob:https://media.example/source' } });
-const captureTab = createdTabs.at(-1);
-if (!openedCapture.ok || !captureTab?.url.includes('captureTab=7') || !captureTab.url.includes('captureBlob=blob%3Ahttps%3A%2F%2Fmedia.example%2Fsource')) throw new Error(`Blob capture intent was not encoded into its control page: ${JSON.stringify({ openedCapture, captureTab })}`);
+const openCaptureControl = () => send({ type: 'capture.control.open', payload: { tabId: 7, sourceContextId: oldSourceContextId, objectUrl: 'blob:https://media.example/source' } });
+const captureUrl = api.runtime.getURL('dist/app.html?surface=options&captureTab=7&captureBlob=blob%3Ahttps%3A%2F%2Fmedia.example%2Fsource');
+const tabsBeforeCapture = createdTabs.length;
+assert.equal((await openCaptureControl()).ok, true);
+assert.equal(createdWindows.length, 1, 'Capture control should open a separate window');
+assert.deepEqual(createdWindows[0], { type: 'popup', focused: true, url: captureUrl, width: 500, height: 720, left: -616, top: 90 });
+assert.equal(createdTabs.length, tabsBeforeCapture);
+
+rejectWindowCreate = true;
+assert.equal((await openCaptureControl()).ok, true);
+rejectWindowCreate = false;
+assert.equal(createdTabs.length, tabsBeforeCapture + 1);
+assert.equal(createdTabs.at(-1).url, captureUrl);
 const staleCapture = await send({ type: 'capture.control.open', payload: { tabId: 7, sourceContextId: 'stale', objectUrl: 'blob:https://media.example/source' } });
 if (staleCapture.ok || staleCapture.error !== 'capture_document_changed') throw new Error(`Stale Blob capture intent was accepted: ${JSON.stringify(staleCapture)}`);
 await send({ type: 'media.add', candidate: { url: 'blob:https://media.example/source', mime: 'video/unknown', source: 'dom' } }, { tab: { id: 7 } });
